@@ -1,134 +1,151 @@
-// Boot and the one loop: input is read every frame, the world advances in fixed 1/60 s steps
-// (several in a slow frame, none in a fast one), and the renderer paints what is there. The game
-// moves between four screens: title, play, paused and game over.
-//
-// ?seed=N fixes the falling pattern. ?shot=start|play|end (with &seed=N) stages that scene
-// instead of running the loop, paints it twice and sets window.__shotReady for a screenshot.
-import { BEST_KEY, LIVES, STEP } from './config.js';
-import { createRandom } from './random.js';
-import { createWorld, EVENT_HIT, EVENT_OVER } from './world.js';
-import { ACTION_CONFIRM, ACTION_PAUSE, createInput } from './input.js';
-import { createRenderer, SCREEN_OVER, SCREEN_PAUSED, SCREEN_PLAY, SCREEN_TITLE } from './render.js';
-import { stageShot } from './shots.js';
+// Boot and the game loop: wire the canvas, read the player, run a tick of the
+// match, and draw it. The human steers one player; the rest are the AI's.
 
-/** The longest frame the loop catches up on; a longer stall (a hidden tab) is dropped, not replayed. */
-const MAX_FRAME = 0.25;
+import { VIEW, PLAY, TEAMS } from './config.js';
+import { norm, clockText } from './util.js';
+import { attachInput, input } from './input.js';
+import { ensureAudio, sfx } from './audio.js';
+import { makeWorld, placeKickoff, selectControlled } from './entities.js';
+import { updateAI, bestPassTarget, passVector } from './ai.js';
+import { stepPlayers, stepBall, stepPossession } from './physics.js';
+import { startMatch, registerGoal, updateMatch } from './match.js';
+import { drawWorld } from './render.js';
+import { drawHud } from './hud.js';
+import { applyShot } from './shots.js';
 
-const params = new URLSearchParams(window.location.search);
-const shot = params.get('shot');
-const seedParam = Number.parseInt(params.get('seed') ?? '', 10);
-const seed = Number.isInteger(seedParam) ? seedParam : Math.floor(Math.random() * 4294967296);
+const canvas = document.getElementById('pitch');
+canvas.width = VIEW.width;
+canvas.height = VIEW.height;
+const ctx = canvas.getContext('2d');
+const statusLine = document.getElementById('status');
 
-const canvas = document.getElementById('game');
-const status = document.getElementById('status');
-const world = createWorld(createRandom(seed));
-const renderer = createRenderer(canvas);
+attachInput(canvas);
+window.addEventListener('keydown', ensureAudio, { once: true });
+window.addEventListener('pointerdown', ensureAudio, { once: true });
 
-function readBest() {
-  try {
-    return Number.parseInt(window.localStorage.getItem(BEST_KEY) ?? '0', 10) || 0;
-  } catch {
-    return 0;
+const world = makeWorld();
+let last = performance.now();
+
+// ---- the human's two buttons -------------------------------------------------
+
+function doPass(p) {
+  if (world.ball.owner !== p) return;
+  const mate = bestPassTarget(world, p);
+  if (!mate) return;
+  world.ball.owner = null;
+  world.ball.vel = passVector(p, mate);
+  world.ball.cooldown = 0.12;
+  world.ball.lastTouch = p.team;
+  world.stats.passes[p.team] += 1;
+  sfx.pass();
+}
+
+function doShot(p, power) {
+  if (world.ball.owner !== p) return;
+  const aim = norm(input.mouse.x - p.pos.x, input.mouse.y - p.pos.y);
+  const dir = aim.x || aim.y ? aim : p.facing;
+  world.ball.owner = null;
+  world.ball.vel = { x: dir.x * PLAY.shotSpeed * power, y: dir.y * PLAY.shotSpeed * power };
+  world.ball.vz = 300 * power;
+  world.ball.cooldown = 0.12;
+  world.ball.lastTouch = p.team;
+  world.stats.shots[p.team] += 1;
+  sfx.kick(power);
+}
+
+function cycleControl() {
+  const outfield = world.players
+    .filter((p) => p.team === 0 && !p.isKeeper)
+    .sort((a, b) => Math.hypot(a.pos.x - world.ball.pos.x, a.pos.y - world.ball.pos.y) - Math.hypot(b.pos.x - world.ball.pos.x, b.pos.y - world.ball.pos.y));
+  const i = outfield.indexOf(world.controlled);
+  world.controlled = outfield[(i + 1) % outfield.length];
+  world.switchLock = 1.4;
+}
+
+function humanActions(dt) {
+  if (world.switchLock > 0) world.switchLock -= dt;
+  else selectControlled(world);
+  const p = world.controlled;
+  if (!p) return;
+
+  const stick = input.axis();
+  const sprint = (input.held('ShiftLeft') || input.held('ShiftRight')) && p.stamina > PLAY.staminaFloor;
+  const speed = sprint ? PLAY.sprint : PLAY.walk;
+  p.desired = { x: stick.x * speed, y: stick.y * speed };
+  if ((stick.x || stick.y) && sprint) p.stamina = Math.max(0, p.stamina - PLAY.staminaDrain * dt);
+  else p.stamina = Math.min(100, p.stamina + PLAY.staminaRegen * dt);
+
+  // Standing still, the mouse aims you; running, you face where you run.
+  if (Math.hypot(p.vel.x, p.vel.y) < 40) {
+    const aim = norm(input.mouse.x - p.pos.x, input.mouse.y - p.pos.y);
+    if (aim.x || aim.y) p.facing = aim;
+  }
+
+  if (input.take('KeyQ')) cycleControl();
+  if (input.take('Space')) doPass(p);
+
+  const clicked = input.mouse.click;
+  const pressedJ = input.take('KeyJ');
+  if (clicked || pressedJ) {
+    const held = clicked ? Math.min(1, (performance.now() - input.mouse.downSince) / 1000 / PLAY.maxShotCharge) : 0.7;
+    doShot(p, 0.55 + 0.45 * held);
   }
 }
 
-function saveBest(value) {
-  try {
-    window.localStorage.setItem(BEST_KEY, String(value));
-  } catch {
-    // Storage can be off (private windows): the best score then lasts this visit only.
+// ---- one tick of the world ---------------------------------------------------
+
+function tick(dt) {
+  if (world.frozen) return;
+
+  if (world.phase === 'title') {
+    if (input.take('Enter') || input.take('NumpadEnter')) startMatch(world);
+    return;
+  }
+  if (world.phase === 'fulltime') {
+    if (input.take('KeyR')) startMatch(world);
+    return;
+  }
+  if (world.phase !== 'play') {
+    updateMatch(world, dt);
+    return;
+  }
+
+  humanActions(dt);
+  updateAI(world, dt);
+  stepPlayers(world, dt);
+  const goal = stepBall(world, dt);
+  stepPossession(world, dt);
+  if (goal !== null) registerGoal(world, goal);
+  updateMatch(world, dt);
+}
+
+// ---- drawing -----------------------------------------------------------------
+
+function render(t) {
+  ctx.clearRect(0, 0, VIEW.width, VIEW.height);
+  drawWorld(ctx, world, t);
+  drawHud(ctx, world);
+  if (statusLine) {
+    statusLine.textContent = `${TEAMS[0].short} ${world.score[0]} to ${world.score[1]} ${TEAMS[1].short}, ${clockText(world.matchSeconds)}, ${world.phase}`;
   }
 }
 
-function runShot(name) {
-  const scene = stageShot(name, world);
-  let painted = 0;
-  function paint() {
-    renderer.draw(world.state, scene.screen, scene.best);
-    painted += 1;
-    if (painted < 2) requestAnimationFrame(paint);
-    else window.__shotReady = true;
-  }
-  requestAnimationFrame(paint);
-}
-
-function runGame() {
-  const input = createInput(canvas);
-  let screen = SCREEN_TITLE;
-  let best = readBest();
-  let accumulator = 0;
-  let last = performance.now();
-
-  // Screen readers (and anyone watching the page's text) hear the screen changes and each hit.
-  function announce(message) {
-    status.textContent = message;
-  }
-
-  function startGame() {
-    world.reset();
-    accumulator = 0;
-    screen = SCREEN_PLAY;
-    announce(`Playing. ${LIVES} lives.`);
-  }
-
-  function endGame() {
-    screen = SCREEN_OVER;
-    if (world.state.score > best) {
-      best = world.state.score;
-      saveBest(best);
-    }
-    announce(`Game over. Score ${world.state.score}. Best ${best}.`);
-  }
-
-  function handleActions() {
-    const actions = input.takeActions();
-    if (actions & ACTION_CONFIRM && (screen === SCREEN_TITLE || screen === SCREEN_OVER)) startGame();
-    else if (actions & ACTION_PAUSE && screen === SCREEN_PLAY) {
-      screen = SCREEN_PAUSED;
-      announce('Paused.');
-    } else if (actions & (ACTION_PAUSE | ACTION_CONFIRM) && screen === SCREEN_PAUSED) {
-      screen = SCREEN_PLAY;
-      announce('Playing.');
-    }
-  }
-
-  function step() {
-    if (screen === SCREEN_TITLE) {
-      world.step(STEP, 0, true);
-      return;
-    }
-    const events = world.step(STEP, input.direction(), false);
-    if (events & EVENT_OVER) endGame();
-    else if (events & EVENT_HIT) announce(world.state.lives === 1 ? 'Hit. 1 life left.' : `Hit. ${world.state.lives} lives left.`);
-  }
-
-  function frame(now) {
-    requestAnimationFrame(frame);
-    accumulator += Math.min((now - last) / 1000, MAX_FRAME);
-    last = now;
-    handleActions();
-    if (screen === SCREEN_TITLE || screen === SCREEN_PLAY) {
-      while (accumulator >= STEP && (screen === SCREEN_TITLE || screen === SCREEN_PLAY)) {
-        step();
-        accumulator -= STEP;
-      }
-    } else {
-      accumulator = 0;
-    }
-    renderer.draw(world.state, screen, best);
-  }
-
-  // Leaving the tab pauses a running game rather than letting blocks fall unseen.
-  document.addEventListener('visibilitychange', () => {
-    if (document.hidden && screen === SCREEN_PLAY) {
-      screen = SCREEN_PAUSED;
-      announce('Paused.');
-    }
-  });
-
-  announce('Block Dodger. Press Space or click to start.');
+function frame(now) {
+  const dt = Math.min(0.033, (now - last) / 1000);
+  last = now;
+  tick(dt);
+  render(now / 1000);
+  input.endFrame();
   requestAnimationFrame(frame);
 }
 
-if (shot) runShot(shot);
-else runGame();
+// A screenshot scene, when the URL asks for one; otherwise the title screen.
+const params = new URLSearchParams(window.location.search);
+if (!applyShot(world, params)) {
+  world.phase = 'title';
+  placeKickoff(world, 0);
+}
+// Paint once before the first animation frame: a headless capture that fires
+// at the load event then still sees the game, not an empty canvas.
+render(0);
+requestAnimationFrame(frame);
